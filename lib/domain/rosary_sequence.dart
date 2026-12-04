@@ -66,6 +66,53 @@ List<RosaryStep> buildRosarySteps(MysterySetId setId) {
   return steps;
 }
 
+/// Consecutive spoken prayers that should play as one gapless playlist.
+///
+/// Meditation has no audio and splits the rosary, so the Our Father that
+/// follows it stays in the same playlist as the Hail Marys after it.
+class PlaybackSegment {
+  const PlaybackSegment(this.stepIndexes);
+
+  final List<int> stepIndexes;
+
+  int playlistIndexFor(int stepIndex) => stepIndexes.indexOf(stepIndex);
+}
+
+List<PlaybackSegment> buildPlaybackSegments(List<RosaryStep> steps) {
+  final List<PlaybackSegment> segments = <PlaybackSegment>[];
+  final List<int> current = <int>[];
+
+  void flush() {
+    if (current.isEmpty) {
+      return;
+    }
+    segments.add(PlaybackSegment(List<int>.from(current)));
+    current.clear();
+  }
+
+  for (int index = 0; index < steps.length; index++) {
+    if (steps[index].assetPath == null) {
+      flush();
+      continue;
+    }
+    current.add(index);
+  }
+  flush();
+  return segments;
+}
+
+PlaybackSegment? playbackSegmentContaining(
+  List<RosaryStep> steps,
+  int stepIndex,
+) {
+  for (final PlaybackSegment segment in buildPlaybackSegments(steps)) {
+    if (segment.playlistIndexFor(stepIndex) >= 0) {
+      return segment;
+    }
+  }
+  return null;
+}
+
 RosaryStep _prayerStep(
   MysterySetId setId,
   RosaryStepKind kind, {

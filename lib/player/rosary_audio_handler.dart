@@ -19,11 +19,14 @@ class RosaryAudioHandler extends BaseAudioHandler {
     AudioPlayer? player,
   }) : _settings = settings,
        _clock = clock ?? DateTime.now,
-       _player = player ?? AudioPlayer(),
+       _player = player ?? AudioPlayer(useLazyPreparation: false),
        _state = initialState,
        playerState = ValueNotifier<RosaryPlayerState>(initialState) {
     _playerStateSubscription = _player.playerStateStream.listen(
       _handlePlayerState,
+    );
+    _playlistIndexSubscription = _player.currentIndexStream.listen(
+      _handlePlaylistIndex,
     );
   }
 
@@ -34,6 +37,7 @@ class RosaryAudioHandler extends BaseAudioHandler {
 
   RosaryPlayerState _state;
   StreamSubscription<PlayerState>? _playerStateSubscription;
+  StreamSubscription<int?>? _playlistIndexSubscription;
   StreamSubscription<AudioInterruptionEvent>? _interruptionSubscription;
   StreamSubscription<void>? _noisySubscription;
   Timer? _meditationTimer;
@@ -42,6 +46,8 @@ class RosaryAudioHandler extends BaseAudioHandler {
   int _playGeneration = 0;
   int? _loadedGeneration;
   int? _preparedIndex;
+  int? _expectedPlaylistIndex;
+  List<int>? _segmentStepIndexes;
   bool _advancing = false;
   bool _hasActivatedService = false;
 
@@ -64,9 +70,7 @@ class RosaryAudioHandler extends BaseAudioHandler {
   Future<void> play() async {
     _hasActivatedService = true;
     if (_state.isCompleted) {
-      _emit(
-        _state.copyWith(stepIndex: 0, isCompleted: false, isPlaying: true),
-      );
+      _emit(_state.copyWith(stepIndex: 0, isCompleted: false, isPlaying: true));
       await _startCurrentStep();
       return;
     }
@@ -85,7 +89,7 @@ class RosaryAudioHandler extends BaseAudioHandler {
       return;
     }
     if (_preparedIndex == _state.stepIndex && _canResumeCurrentAudio()) {
-      await _player.play();
+      _beginPlayback(_loadedGeneration ?? _playGeneration);
       _publishPlayback();
       return;
     }
@@ -126,10 +130,7 @@ class RosaryAudioHandler extends BaseAudioHandler {
     }
     if (_state.isCompleted) {
       _emit(
-        _state.copyWith(
-          isCompleted: false,
-          stepIndex: _state.steps.length - 1,
-        ),
+        _state.copyWith(isCompleted: false, stepIndex: _state.steps.length - 1),
       );
       await _restartCurrent();
       return;
@@ -155,7 +156,7 @@ class RosaryAudioHandler extends BaseAudioHandler {
     _cancelMeditationTimer();
     _playGeneration++;
     await _player.stop();
-    _preparedIndex = null;
+    _clearLoadedSegment();
     _emit(_state.copyWith(isPlaying: false));
     await super.stop();
   }
@@ -172,7 +173,7 @@ class RosaryAudioHandler extends BaseAudioHandler {
     _meditationRemaining = null;
     _playGeneration++;
     await _player.stop();
-    _preparedIndex = null;
+    _clearLoadedSegment();
     _emit(
       RosaryPlayerState(
         setId: setId,
@@ -194,8 +195,7 @@ class RosaryAudioHandler extends BaseAudioHandler {
       return;
     }
     _emit(_state.copyWith(speed: speed));
-    if (_preparedIndex == _state.stepIndex &&
-        _state.currentStep?.kind != RosaryStepKind.meditation) {
+    if (_segmentStepIndexes != null) {
       await _player.setSpeed(speed);
     }
   }
@@ -225,6 +225,7 @@ class RosaryAudioHandler extends BaseAudioHandler {
   Future<void> disposeHandler() async {
     _cancelMeditationTimer();
     await _playerStateSubscription?.cancel();
+    await _playlistIndexSubscription?.cancel();
     await _interruptionSubscription?.cancel();
     await _noisySubscription?.cancel();
     playerState.dispose();
@@ -249,43 +250,222 @@ class RosaryAudioHandler extends BaseAudioHandler {
         continue;
       }
       if (step.kind == RosaryStepKind.meditation) {
-        await _player.stop();
-        _preparedIndex = null;
-        _meditationRemaining = Duration(seconds: _state.meditationSeconds);
-        if (!_state.isPlaying) {
-          _publishPlayback();
-          return;
-        }
-        await _activateSession();
-        _armMeditation(generation, _meditationRemaining!);
-        _publishPlayback();
+        await _enterMeditation(generation);
         return;
       }
-      final String? assetPath = step.assetPath;
-      if (assetPath == null) {
-        _emit(_state.copyWith(isPlaying: false));
-        return;
-      }
-      try {
-        await _player.setAudioSource(AudioSource.asset(assetPath));
-        if (generation != _playGeneration) {
-          return;
-        }
-        await _player.setSpeed(_state.speed);
-        _preparedIndex = _state.stepIndex;
-        _loadedGeneration = generation;
-        if (_state.isPlaying) {
-          await _player.play();
-        }
-        _publishPlayback();
-      } catch (error, stackTrace) {
-        debugPrint('Unable to play $assetPath: $error\n$stackTrace');
-        if (generation == _playGeneration) {
-          _emit(_state.copyWith(isPlaying: false));
-        }
-      }
+      await _loadSegment(
+        generation: generation,
+        stepIndex: _state.stepIndex,
+        autoplay: _state.isPlaying,
+      );
       return;
     }
+  }
+
+  Future<void> _enterMeditation(int generation) async {
+    if (_player.playing) {
+      await _player.pause();
+    }
+    if (generation != _playGeneration) {
+      return;
+    }
+    final int nextIndex = _state.stepIndex + 1;
+    if (_state.isPlaying &&
+        nextIndex < _state.steps.length &&
+        _state.steps[nextIndex].assetPath != null) {
+      await _loadSegment(
+        generation: generation,
+        stepIndex: nextIndex,
+        autoplay: false,
+      );
+      if (generation != _playGeneration) {
+        return;
+      }
+    }
+    _meditationRemaining = Duration(seconds: _state.meditationSeconds);
+    if (!_state.isPlaying) {
+      _publishPlayback();
+      return;
+    }
+    await _activateSession();
+    _armMeditation(generation, _meditationRemaining!);
+    _publishPlayback();
+  }
+
+  /// Loads the spoken prayers from [stepIndex] through the next meditation.
+  ///
+  /// The Our Father and the Hail Marys that follow it stay in one playlist, so
+  /// the player does not reload between them. [play] is not awaited: on Android
+  /// that future stays pending until the playlist ends, and waiting for it here
+  /// used to swallow the completion of the Our Father that starts each mystery.
+  Future<void> _loadSegment({
+    required int generation,
+    required int stepIndex,
+    required bool autoplay,
+  }) async {
+    final PlaybackSegment? segment = playbackSegmentContaining(
+      _state.steps,
+      stepIndex,
+    );
+    if (segment == null) {
+      _emit(_state.copyWith(isPlaying: false));
+      return;
+    }
+    final int playlistIndex = segment.playlistIndexFor(stepIndex);
+    final bool canReuse =
+        listEquals(_segmentStepIndexes, segment.stepIndexes) &&
+        _canResumeCurrentAudio();
+    if (canReuse) {
+      await _seekPlaylist(playlistIndex);
+      if (generation != _playGeneration) {
+        return;
+      }
+      _preparedIndex = stepIndex;
+      _loadedGeneration = generation;
+      if (autoplay) {
+        _beginPlayback(generation);
+      }
+      _publishPlayback();
+      return;
+    }
+    _segmentStepIndexes = null;
+    _expectedPlaylistIndex = playlistIndex;
+    try {
+      await _player.setAudioSources(
+        <AudioSource>[
+          for (final int index in segment.stepIndexes)
+            AudioSource.asset(_state.steps[index].assetPath!),
+        ],
+        initialIndex: playlistIndex,
+        initialPosition: Duration.zero,
+      );
+      if (generation != _playGeneration) {
+        return;
+      }
+      await _player.setSpeed(_state.speed);
+      if (generation != _playGeneration) {
+        return;
+      }
+      _segmentStepIndexes = segment.stepIndexes;
+      _preparedIndex = stepIndex;
+      _loadedGeneration = generation;
+      if (autoplay) {
+        _beginPlayback(generation);
+      }
+      _publishPlayback();
+    } catch (error, stackTrace) {
+      debugPrint('Unable to play rosary audio: $error\n$stackTrace');
+      if (generation == _playGeneration) {
+        _emit(_state.copyWith(isPlaying: false));
+      }
+    }
+  }
+
+  Future<void> _seekPlaylist(int playlistIndex) async {
+    _expectedPlaylistIndex = playlistIndex;
+    final bool atStart =
+        _player.currentIndex == playlistIndex &&
+        _player.position <= Duration.zero;
+    if (atStart) {
+      return;
+    }
+    await _player.seek(Duration.zero, index: playlistIndex);
+  }
+
+  void _beginPlayback(int generation) {
+    if (!_state.isPlaying) {
+      return;
+    }
+    unawaited(_finishPlayback(generation));
+  }
+
+  Future<void> _finishPlayback(int generation) async {
+    try {
+      await _player.play();
+    } catch (error, stackTrace) {
+      if (generation != _playGeneration) {
+        return;
+      }
+      debugPrint('Unable to play rosary audio: $error\n$stackTrace');
+      _emit(_state.copyWith(isPlaying: false));
+      return;
+    }
+    if (generation != _playGeneration || !_state.isPlaying) {
+      return;
+    }
+    if (_state.currentStep?.kind == RosaryStepKind.meditation) {
+      return;
+    }
+    if (!_playlistHasFinished()) {
+      return;
+    }
+    await _advanceFrom(generation);
+  }
+
+  bool _playlistHasFinished() {
+    if (_player.processingState != ProcessingState.completed) {
+      return false;
+    }
+    final List<int>? segment = _segmentStepIndexes;
+    final int? playlistIndex = _player.currentIndex;
+    if (segment == null || playlistIndex == null) {
+      return true;
+    }
+    return playlistIndex >= segment.length - 1;
+  }
+
+  void _handlePlaylistIndex(int? playlistIndex) {
+    if (playlistIndex == null || _loadedGeneration != _playGeneration) {
+      return;
+    }
+    if (_state.currentStep?.kind == RosaryStepKind.meditation) {
+      return;
+    }
+    final List<int>? segment = _segmentStepIndexes;
+    if (segment == null ||
+        playlistIndex < 0 ||
+        playlistIndex >= segment.length) {
+      return;
+    }
+    final int? expected = _expectedPlaylistIndex;
+    final bool isExpected = playlistIndex == expected;
+    final bool isAutoAdvance =
+        expected != null && playlistIndex == expected + 1;
+    if (!isExpected && !isAutoAdvance) {
+      return;
+    }
+    _expectedPlaylistIndex = playlistIndex;
+    final int stepIndex = segment[playlistIndex];
+    if (stepIndex == _state.stepIndex) {
+      return;
+    }
+    _preparedIndex = stepIndex;
+    _emit(_state.copyWith(stepIndex: stepIndex, isCompleted: false));
+  }
+
+  void _syncCompletedPlaylistStep() {
+    final List<int>? segment = _segmentStepIndexes;
+    final int? playlistIndex = _player.currentIndex;
+    if (segment == null ||
+        playlistIndex == null ||
+        playlistIndex < 0 ||
+        playlistIndex >= segment.length) {
+      return;
+    }
+    _expectedPlaylistIndex = playlistIndex;
+    final int stepIndex = segment[playlistIndex];
+    if (stepIndex == _state.stepIndex) {
+      return;
+    }
+    _preparedIndex = stepIndex;
+    _emit(_state.copyWith(stepIndex: stepIndex, isCompleted: false));
+  }
+
+  void _clearLoadedSegment() {
+    _preparedIndex = null;
+    _loadedGeneration = null;
+    _expectedPlaylistIndex = null;
+    _segmentStepIndexes = null;
   }
 
   Future<void> _moveTo(int index) async {
@@ -300,8 +480,8 @@ class RosaryAudioHandler extends BaseAudioHandler {
       await _startCurrentStep();
       return;
     }
-    await _player.stop();
-    _preparedIndex = null;
+    await _player.pause();
+    _clearLoadedSegment();
     if (_state.steps[index].kind == RosaryStepKind.meditation) {
       _meditationRemaining = Duration(seconds: _state.meditationSeconds);
     }
@@ -321,9 +501,10 @@ class RosaryAudioHandler extends BaseAudioHandler {
       return;
     }
     if (_preparedIndex == _state.stepIndex && _canResumeCurrentAudio()) {
-      await _player.seek(Duration.zero);
+      final int playlistIndex = _expectedPlaylistIndex ?? 0;
+      await _seekPlaylist(playlistIndex);
       if (_state.isPlaying) {
-        await _player.play();
+        _beginPlayback(_loadedGeneration ?? _playGeneration);
       }
       _publishPlayback();
       return;
@@ -364,7 +545,7 @@ class RosaryAudioHandler extends BaseAudioHandler {
     _meditationRemaining = null;
     _playGeneration++;
     await _player.stop();
-    _preparedIndex = null;
+    _clearLoadedSegment();
     _hasActivatedService = true;
     _emit(
       _state.copyWith(
@@ -415,6 +596,10 @@ class RosaryAudioHandler extends BaseAudioHandler {
         _state.currentStep?.kind == RosaryStepKind.meditation) {
       return;
     }
+    if (!_playlistHasFinished()) {
+      return;
+    }
+    _syncCompletedPlaylistStep();
     _advanceFrom(_playGeneration);
   }
 
@@ -496,9 +681,7 @@ class RosaryAudioHandler extends BaseAudioHandler {
     final Duration total = Duration(seconds: _state.meditationSeconds);
     if (_meditationEndsAt != null && _state.isPlaying) {
       final Duration remaining = _meditationEndsAt!.difference(_clock());
-      final Duration clamped = remaining.isNegative
-          ? Duration.zero
-          : remaining;
+      final Duration clamped = remaining.isNegative ? Duration.zero : remaining;
       final Duration elapsed = total - clamped;
       return elapsed.isNegative ? Duration.zero : elapsed;
     }

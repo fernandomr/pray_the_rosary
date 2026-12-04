@@ -47,7 +47,9 @@ void main() {
       expect(decadeSteps[1].assetPath, isNull);
       expect(decadeSteps[2].kind, RosaryStepKind.ourFather);
       expect(
-        decadeSteps.where((RosaryStep step) => step.kind == RosaryStepKind.hailMary),
+        decadeSteps.where(
+          (RosaryStep step) => step.kind == RosaryStepKind.hailMary,
+        ),
         hasLength(10),
       );
       expect(decadeSteps.last.kind, RosaryStepKind.gloryBe);
@@ -55,9 +57,38 @@ void main() {
 
     expect(steps[steps.length - 2].kind, RosaryStepKind.hailHolyQueen);
     expect(steps.last.kind, RosaryStepKind.signOfTheCross);
+    expect(steps.last.assetPath, prayerAssetPath(PrayerId.signOfTheCross));
+  });
+
+  test('decade our father and the first hail mary share a playlist', () {
+    final List<RosaryStep> steps = buildRosarySteps(MysterySetId.joyful);
+    final List<PlaybackSegment> segments = buildPlaybackSegments(steps);
+    final int ourFatherIndex = steps.indexWhere(
+      (RosaryStep step) =>
+          step.kind == RosaryStepKind.ourFather && step.mysteryIndex == 1,
+    );
+    final PlaybackSegment segment = segments.firstWhere(
+      (PlaybackSegment candidate) =>
+          candidate.stepIndexes.contains(ourFatherIndex),
+    );
+    final int playlistIndex = segment.playlistIndexFor(ourFatherIndex);
+
     expect(
-      steps.last.assetPath,
-      prayerAssetPath(PrayerId.signOfTheCross),
+      steps[segment.stepIndexes[playlistIndex + 1]].kind,
+      RosaryStepKind.hailMary,
+    );
+    expect(steps[segment.stepIndexes[playlistIndex + 1]].hailMaryIndex, 1);
+    expect(
+      segment.stepIndexes.where(
+        (int index) => steps[index].kind == RosaryStepKind.meditation,
+      ),
+      isEmpty,
+    );
+    expect(
+      segments
+          .expand((PlaybackSegment candidate) => candidate.stepIndexes)
+          .where((int index) => steps[index].assetPath == null),
+      isEmpty,
     );
   });
 
@@ -99,11 +130,7 @@ void main() {
           expect(step.kind, RosaryStepKind.meditation);
           continue;
         }
-        expect(
-          File(assetPath).existsSync(),
-          isTrue,
-          reason: assetPath,
-        );
+        expect(File(assetPath).existsSync(), isTrue, reason: assetPath);
       }
     }
   });
