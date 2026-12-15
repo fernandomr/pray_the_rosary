@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-const Color tercoSeedColor = Color(0xFF1A365D);
+const Color tercoSeedColor = Color(0xFF0C3C86);
 
 ThemeData tercoLightTheme() {
   return ThemeData(
